@@ -722,19 +722,30 @@ class AppPopup(QFrame):
 class AppIcon(QToolButton):
     refresh = pyqtSignal()
     go_to_folder = pyqtSignal(object)
-    MAX_TAP_DISTANCE = 10
 
-    def __init__(self, app, parent=None):
+    # horizontal room the button needs around the text so that the whole
+    # button stays inside its grid column
+    TEXT_MARGIN = 8
+
+    def __init__(self, app, column_width=80, parent=None):
         super(AppIcon, self).__init__(parent)
         self.app = app
-        self.setText(app["name"].replace("&", "&&"))
+        # names are elided to the button width (see resizeEvent); the
+        # maximum width keeps the button and the icon grid inside the screen
+        self._full_name = app["name"]
+        self.setText(self._full_name.replace("&", "&&"))
+        self.setToolTip(self._full_name)
         self.setIcon(QIcon(app["icon"]))
         self.setIconSize(app["icon"].size())
-
+        self.setMaximumWidth(column_width)
         self.grabGesture(Qt.TapAndHoldGesture, Qt.DontStartGestureOnChildren)
 
         self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         self.setObjectName("launcher-icon")
+
+        # set when the tap-and-hold gesture has opened the popup, so the
+        # mouse release ending the long press must not launch the app
+        self._longpress = False
         self._tap_guard = None
 
     def _get_tap_guard(self):
@@ -757,7 +768,7 @@ class AppIcon(QToolButton):
                 guard = TouchTapGuard(
                     scroll_area,
                     scroller=scroller,
-                    max_tap_distance=self.MAX_TAP_DISTANCE,
+                    max_tap_distance=10,
                     parent=scroll_area or self,
                 )
                 if scroll_area is not None:
@@ -765,7 +776,39 @@ class AppIcon(QToolButton):
             self._tap_guard = guard
         return self._tap_guard
 
+    def resizeEvent(self, event):
+        # elide the name to the available width. At this point the widget
+        # has its final font, including the stylesheet settings.
+        fm = QFontMetrics(self.font())
+        text = fm.elidedText(self._full_name, Qt.ElideRight,
+                             max(0, self.width() - self.TEXT_MARGIN))
+        text = text.replace("&", "&&")
+        if text != self.text():
+            QToolButton.setText(self, text)
+        QToolButton.resizeEvent(self, event)
+
+    def event(self, event):
+        if event.type() != QEvent.Gesture:
+            return QToolButton.event(self, event)
+
+        for g in event.activeGestures():
+            if g.state() == Qt.GestureFinished:
+                self._longpress = True
+                self._get_tap_guard().mark_suppressed()
+                self.setDown(False)
+                # get all the app details from the IconGrid
+                popup = AppPopup(self)
+                popup.refresh.connect(self.on_refresh)
+                popup.go_to_folder.connect(self.on_go_to_folder)
+                popup.show()
+
+        event.accept()
+        return True
+
     def mousePressEvent(self, event):
+        # a fresh press always starts a normal click cycle; this also
+        # clears a stale flag when the popup grabbed the release
+        self._longpress = False
         if event.button() == Qt.LeftButton:
             if not self._get_tap_guard().on_press(event.globalPos()):
                 event.ignore()
@@ -781,6 +824,12 @@ class AppIcon(QToolButton):
         QToolButton.mouseMoveEvent(self, event)
 
     def mouseReleaseEvent(self, event):
+        if self._longpress:
+            # the release ends a long press; do not emit clicked
+            self._longpress = False
+            self.setDown(False)
+            event.accept()
+            return
         if event.button() == Qt.LeftButton:
             decision = self._get_tap_guard().consume_release(
                 event.globalPos(),
@@ -793,23 +842,6 @@ class AppIcon(QToolButton):
                 return
         QToolButton.mouseReleaseEvent(self, event)
 
-    def event(self, event):
-        if event.type() != QEvent.Gesture:
-            return QToolButton.event(self, event)
-
-        for g in event.activeGestures():
-            if g.state() == Qt.GestureFinished:
-                self._get_tap_guard().mark_suppressed()
-                self.setDown(False)
-                # get all the app details from the IconGrid
-                popup = AppPopup(self)
-                popup.refresh.connect(self.on_refresh)
-                popup.go_to_folder.connect(self.on_go_to_folder)
-                popup.show()
-
-        event.accept()
-        return True
-        
         
     def on_refresh(self):
         self.refresh.emit()
@@ -879,11 +911,13 @@ class IconGrid(QWidget):
         cache_key = id(self.apps)
         cached = self._page_cache.get(cache_key)
         if cached is not None and cached[0] is self.apps:
+            # re-use self._page_cache
             buttons = cached[1]
         else:
+            # build up buttons and self._page_cache
             buttons = []
             for app in self.apps:
-                but = AppIcon(app, self)
+                but = AppIcon(app, self.columnWidth, self)
                 but.refresh.connect(self.on_refresh)
                 but.go_to_folder.connect(self.on_go_to_folder)
                 if "exec" in app:
@@ -967,7 +1001,7 @@ class TcpServer(QTcpServer):
 
     def receiveMessage(self):
         # check clients for data
-        for s in list(self.connections):
+        for s in self.connections:
             if s.canReadLine():
                 line = str(s.readLine(), "utf-8").strip()
                 if len(line) > 0:
@@ -1222,7 +1256,11 @@ class Launcher(TouchApplication):
             self.app_executable = executable
 
             if managed.lower() == "launcher-plugin":
-                # Paint busy feedback before synchronous plugin import/initialization
+                # Paint busy feedback before synchronous plugin
+                # import/initialization. This will not work properly
+                # as the plugin might block in the same thread, but it
+                # provides some feedback and could be improved at a
+                # later point.
                 self.popup = BusyAnimation(parent=self.w)
                 self.popup.show()
                 QCoreApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
@@ -1359,7 +1397,7 @@ class Launcher(TouchApplication):
         if self.app_is_running():
             self.app_process.kill()
             try:
-                self.app_process.wait(timeout=2)
+                self.app_process.wait()
             except Exception:
                 pass
 

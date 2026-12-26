@@ -560,7 +560,7 @@ class TouchTapGuard(QObject):
         self._post_drag_cooldown_s = post_drag_cooldown_ms / 1000.0
         self._filter_viewport_clicks = bool(filter_viewport_clicks)
 
-        # Fallback per-widget state (used only before QWindow events arrive, e.g. direct QTest calls)
+        # Fallback per-widget state (used before QWindow events arrive)
         self._press_pos = None
         self._press_scroll = None
         self._suppressed = False
@@ -593,6 +593,7 @@ class TouchTapGuard(QObject):
         # Deferred confirmation timer for single-sample (< min_tap_hold_ms) releases
         self._pending_widget_ref = None
         self._pending_callback = None
+        self._pending_cancel_callback = None
         self._pending_stroke_id = -1
         self._pending_timer = QTimer(self)
         self._pending_timer.setSingleShot(True)
@@ -638,8 +639,28 @@ class TouchTapGuard(QObject):
         self._hooked_window_id = win_id
         self._hooked_top_widget_ref = weakref.ref(top)
 
-    def _in_scroll_viewport(self, global_pos):
+    def _is_blocked_by_overlay(self):
+        """Return True when a popup menu or modal dialog (e.g. TouchKeyboard) is active."""
         if QApplication.activePopupWidget() is not None:
+            return True
+        modal = QApplication.activeModalWidget()
+        if modal is not None:
+            host = self._viewport or self._scroll_area
+            host_win = host.window() if host is not None and hasattr(host, "window") else None
+            if modal is not host_win:
+                return True
+        return False
+
+    def _reset_active_stroke(self):
+        self._phys_active = False
+        self._phys_press_pos = None
+        self._phys_press_scroll = None
+        self._phys_moved = False
+        self._phys_suppressed = False
+        self._cancel_pending_tap()
+
+    def _in_scroll_viewport(self, global_pos):
+        if self._is_blocked_by_overlay():
             return False
         vp = self._viewport
         if vp is None or not vp.isVisible():
@@ -649,29 +670,42 @@ class TouchTapGuard(QObject):
     def _cancel_pending_tap(self):
         if self._pending_timer.isActive():
             self._pending_timer.stop()
+        cancel_cb = self._pending_cancel_callback
         self._pending_widget_ref = None
         self._pending_callback = None
+        self._pending_cancel_callback = None
         self._pending_stroke_id = -1
+        if cancel_cb is not None:
+            cancel_cb()
 
-    def _schedule_deferred_tap(self, widget, callback):
+    def _schedule_deferred_tap(self, widget, callback, cancel_callback=None):
         self._cancel_pending_tap()
         self._pending_widget_ref = weakref.ref(widget) if widget is not None else None
         self._pending_callback = callback
+        self._pending_cancel_callback = cancel_callback
         self._pending_stroke_id = self._last_phys_stroke_id
         self._pending_timer.start(self._coalesce_gap_ms)
 
     def _fire_pending_tap(self):
         cb = self._pending_callback
+        cancel_cb = self._pending_cancel_callback
         w_ref = self._pending_widget_ref
         stroke_id = self._pending_stroke_id
         self._pending_widget_ref = None
         self._pending_callback = None
+        self._pending_cancel_callback = None
         self._pending_stroke_id = -1
         if cb is None or self._phys_active or stroke_id != self._last_phys_stroke_id:
+            if cancel_cb is not None:
+                cancel_cb()
             return
         if self._gesture_suppressed or self._last_phys_suppressed or self.is_scroller_scrolling():
+            if cancel_cb is not None:
+                cancel_cb()
             return
-        if QApplication.activePopupWidget() is not None:
+        if self._is_blocked_by_overlay():
+            if cancel_cb is not None:
+                cancel_cb()
             return
         if w_ref is not None:
             w = w_ref()
@@ -787,6 +821,9 @@ class TouchTapGuard(QObject):
         self._phys_active = False
 
     def _handle_window_mouse(self, etype, event):
+        if self._is_blocked_by_overlay():
+            self._reset_active_stroke()
+            return
         now = time.monotonic()
         if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             self._on_window_press(event, now)
@@ -835,9 +872,12 @@ class TouchTapGuard(QObject):
                 self._suppressed = True
         return not self._suppressed
 
-    def consume_release(self, global_pos, widget=None, callback=None):
+    def consume_release(self, global_pos, widget=None, callback=None, cancel_callback=None):
         """Return 'allow', 'defer', or 'suppress' for a button release."""
         self.attach_window_observer()
+        if self._is_blocked_by_overlay():
+            self._reset_active_stroke()
+            return "suppress"
         if self._seen_window_events:
             suppressed = (
                 self._current_window_suppressed()
@@ -848,7 +888,7 @@ class TouchTapGuard(QObject):
                 self._cancel_pending_tap()
                 return "suppress"
             if callback is not None and self._last_phys_dur_ms < self._min_tap_hold_ms:
-                self._schedule_deferred_tap(widget, callback)
+                self._schedule_deferred_tap(widget, callback, cancel_callback=cancel_callback)
                 return "defer"
             return "allow"
 
@@ -868,13 +908,35 @@ class TouchTapGuard(QObject):
     def should_suppress_release(self, global_pos):
         return self.consume_release(global_pos) == "suppress"
 
+    def _send_viewport_release(self, obj, local_pos, global_pos, modifiers):
+        if obj is None:
+            return
+        try:
+            release_ev = QMouseEvent(
+                QEvent.MouseButtonRelease,
+                local_pos,
+                global_pos,
+                Qt.LeftButton,
+                Qt.NoButton,
+                modifiers,
+            )
+        except RuntimeError:
+            return
+        self._forwarding = True
+        try:
+            QApplication.sendEvent(obj, release_ev)
+        except RuntimeError:
+            pass
+        finally:
+            self._forwarding = False
+
     def eventFilter(self, obj, event):
         etype = event.type()
         if etype in (QEvent.Show, QEvent.ParentChange, QEvent.ShowToParent, QEvent.WindowActivate, QEvent.Paint):
             self.attach_window_observer()
             return False
 
-        if not self._filter_viewport_clicks or self._forwarding:
+        if not self._filter_viewport_clicks or self._forwarding or self._is_blocked_by_overlay():
             return False
         if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             if not self.on_press(event.globalPos()):
@@ -883,22 +945,35 @@ class TouchTapGuard(QObject):
         elif etype == QEvent.MouseMove and (event.buttons() & Qt.LeftButton):
             self.on_move(event.globalPos())
         elif etype == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            if self.should_suppress_release(event.globalPos()):
-                # Release outside viewport so item views reset pressed state without clicking.
-                cancel_pos = QPoint(-1, -1)
-                cancel_ev = QMouseEvent(
-                    QEvent.MouseButtonRelease,
-                    cancel_pos,
-                    obj.mapToGlobal(cancel_pos),
-                    Qt.LeftButton,
-                    Qt.NoButton,
-                    event.modifiers(),
-                )
-                self._forwarding = True
-                try:
-                    QApplication.sendEvent(obj, cancel_ev)
-                finally:
-                    self._forwarding = False
+            local_pos = QPoint(event.pos())
+            global_pos = QPoint(event.globalPos())
+            modifiers = event.modifiers()
+            obj_ref = weakref.ref(obj)
+
+            def _replay_release():
+                target = obj_ref()
+                if target is not None:
+                    self._send_viewport_release(target, local_pos, global_pos, modifiers)
+
+            def _cancel_release():
+                target = obj_ref()
+                if target is not None:
+                    cancel_pos = QPoint(-1, -1)
+                    self._send_viewport_release(
+                        target, cancel_pos, target.mapToGlobal(cancel_pos), modifiers
+                    )
+
+            decision = self.consume_release(
+                global_pos,
+                widget=obj,
+                callback=_replay_release,
+                cancel_callback=_cancel_release,
+            )
+            if decision == "suppress":
+                _cancel_release()
+                event.accept()
+                return True
+            if decision == "defer":
                 event.accept()
                 return True
         return False
@@ -950,6 +1025,8 @@ class TouchApplication(QApplication):
         QApplication.__init__(self, args)
         self.installEventFilter(_LazyTouchHandler(self))
         TouchSetStyle(self)
+        # draw edit box cursors as a solid (non-blinking) vertical line
+        self.setCursorFlashTime(0)
 
 
 _BUSY_FRAME_CACHE = {}
