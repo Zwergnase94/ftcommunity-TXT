@@ -22,7 +22,7 @@ print("""
     <h1><div class="outline"><font color="red">fischer</font><font color="#046ab4">technik</font>&nbsp;<font color="#fcce04">TXT</font></div></h1>
     <center><a href="https://github.com/ftCommunity/ftcommunity-TXT" target="ft-community">community edition</a></center>
     <center style="margin-top: 10px;">
-      <a href="screenshare.html" style="display:inline-block;padding:6px 14px;border-radius:8px;background:rgba(255,255,255,0.18);border:1px solid rgba(255,255,255,0.35);text-decoration:none;font-weight:bold;margin:0 4px;">Screenshare (Live)</a>
+      <a href="screenshare.html" style="display:inline-block;padding:6px 14px;border-radius:8px;background:rgba(255,255,255,0.18);border:1px solid rgba(255,255,255,0.35);text-decoration:none;font-weight:bold;margin:0 4px;">Live Steuerung</a>
       <a href="screenshot.html" style="display:inline-block;padding:6px 14px;border-radius:8px;background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.28);text-decoration:none;margin:0 4px;">Screenshot</a>
     </center>
 
