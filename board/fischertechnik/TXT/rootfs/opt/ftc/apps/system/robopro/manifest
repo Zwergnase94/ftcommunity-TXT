@@ -1,0 +1,15 @@
+[app]
+name: ROBO Pro Coding
+category: System
+author: ft:community
+icon: icon.png
+desc: ROBO Pro Coding bridge settings & firmware version
+exec: robopro_app.py
+managed: yes
+uuid: c9f1a830-2e4b-4d7a-8c5f-1a9b3c5d7e02
+version: 1.0
+firmware: >=1.0.0
+
+[de]
+name: ROBO Pro Coding
+desc: ROBO Pro Coding Server & Version einstellen
