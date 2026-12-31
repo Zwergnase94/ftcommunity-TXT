@@ -717,10 +717,14 @@
 
       let ioConnected = false;
       let outputIsMotor = true;
-      let pollTimer = null;
+      let ioHttpBase = null;
+      let ioEventSource = null;
 
       async function ioApi(payload) {
-        const resp = await fetch("txt_io_api.py", {
+        // Use direct zero-fork HTTP bridge when connected, CGI only for initial status/connect
+        const useDirect = ioHttpBase && payload.action !== "status" && payload.action !== "connect";
+        const url = useDirect ? (ioHttpBase + "/api") : "txt_io_api.py";
+        const resp = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -813,7 +817,15 @@
             card.querySelectorAll("button").forEach((b) => {
               b.addEventListener("click", () => sendM(parseInt(b.dataset.dir, 10)));
             });
-            slider.addEventListener("input", () => { valEl.textContent = slider.value; });
+            let lastSliderSend = 0;
+            slider.addEventListener("input", () => {
+              valEl.textContent = slider.value;
+              const now = performance.now();
+              if (ioConnected && now - lastSliderSend > 75) {
+                lastSliderSend = now;
+                ioApi({ action: "set_motor", motor: m, speed: parseInt(slider.value, 10) });
+              }
+            });
             slider.addEventListener("change", () => sendM(parseInt(slider.value, 10)));
             outputsWrap.appendChild(card);
             motorEls.push({ slider, valEl });
@@ -838,7 +850,15 @@
               if (!ioConnected) return;
               await ioApi({ action: "set_output", output: o, pwm: val });
             };
-            slider.addEventListener("input", () => { valEl.textContent = slider.value; });
+            let lastSliderSend = 0;
+            slider.addEventListener("input", () => {
+              valEl.textContent = slider.value;
+              const now = performance.now();
+              if (ioConnected && now - lastSliderSend > 75) {
+                lastSliderSend = now;
+                ioApi({ action: "set_output", output: o, pwm: parseInt(slider.value, 10) });
+              }
+            });
             slider.addEventListener("change", () => sendO(parseInt(slider.value, 10)));
             btn.addEventListener("click", () => sendO(parseInt(slider.value, 10) > 0 ? 0 : 512));
             outputsWrap.appendChild(row);
@@ -907,20 +927,25 @@
         }
       }
 
-      async function pollIo() {
-        if (!ioConnected) return;
-        try {
-          const res = await ioApi({ action: "state" });
-          applyIoState(res);
-        } catch (_) {}
-      }
-
-      function startPolling() {
+      function startPolling(port) {
         stopPolling();
-        pollTimer = setInterval(pollIo, 350);
+        ioHttpBase = "http://" + location.hostname + ":" + (port || 8088);
+        ioEventSource = new EventSource(ioHttpBase + "/events");
+        ioEventSource.onmessage = (ev) => {
+          try {
+            applyIoState(JSON.parse(ev.data));
+          } catch (_) {}
+        };
+        ioEventSource.onerror = () => {
+          if (!ioConnected) stopPolling();
+        };
       }
       function stopPolling() {
-        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (ioEventSource) {
+          ioEventSource.close();
+          ioEventSource = null;
+        }
+        ioHttpBase = null;
       }
 
       ioToggleBtn.addEventListener("click", async () => {
@@ -930,10 +955,21 @@
             ioStateHint.textContent = "Verbinde…";
             const res = await ioApi({ action: "connect" });
             applyIoState(res);
-            if (res.connected) startPolling();
+            if (res.connected) startPolling(res.http_port);
           } else {
+            const base = ioHttpBase;
             stopPolling();
-            await ioApi({ action: "disconnect" });
+            if (base) {
+              try {
+                await fetch(base + "/api", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "disconnect" })
+                });
+              } catch (_) {}
+            } else {
+              await ioApi({ action: "disconnect" });
+            }
             setIoUiConnected(false);
           }
         } finally {
@@ -983,7 +1019,7 @@
           updateCamBadge(!!res.camera);
           if (res.connected) {
             applyIoState(res);
-            startPolling();
+            startPolling(res.http_port);
           }
         } catch (_) {
           updateCamBadge(false);

@@ -3,9 +3,14 @@
 """
 On-demand TXT IO bridge daemon for the Web Cockpit.
 
-Listens on a local UNIX socket (/tmp/txt_io_daemon.sock), keeps a single
-ftrobopy direct connection alive at a gentle 20 Hz update rate, and
-automatically stops all outputs & exits after IDLE_TIMEOUT_SEC of inactivity.
+Provides:
+  1. UNIX socket (/tmp/txt_io_daemon.sock) for txt_io_api.py startup/health checks
+  2. Built-in zero-fork HTTP/SSE server on port 8088:
+       - GET  /events  -> Server-Sent Events (pushes state immediately on change)
+       - POST /api     -> instant (<10 ms) motor/output/input/counter commands
+
+Automatically stops all outputs and exits after IDLE_TIMEOUT_SEC with no
+active SSE clients or requests.
 """
 
 import glob
@@ -14,9 +19,12 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SOCK_PATH = "/tmp/txt_io_daemon.sock"
+HTTP_PORT = 8088
 IDLE_TIMEOUT_SEC = 15.0
 
 INPUT_MODE_MAP = {
@@ -31,10 +39,10 @@ class TxtIoBridge:
     def __init__(self):
         import ftrobopy
 
-        self.ft = ftrobopy
-        self.txt = ftrobopy.ftrobopy("auto", update_interval=0.05)
+        self.lock = threading.Lock()
+        self.txt = ftrobopy.ftrobopy("auto", update_interval=0.025)
         self.input_modes = ["switch"] * 8
-        self.motor_mode = [True, True, True, True]  # True = M1..M4, False = O-pair
+        self.motor_mode = [True, True, True, True]
         self.pwm = [0] * 8
         self._apply_config()
 
@@ -118,6 +126,7 @@ class TxtIoBridge:
             motors.append(a if a > 0 else (-b if b > 0 else 0))
         return {
             "connected": True,
+            "http_port": HTTP_PORT,
             "inputs": inputs,
             "input_modes": list(self.input_modes),
             "counters": counters,
@@ -127,13 +136,51 @@ class TxtIoBridge:
             "camera": bool(glob.glob("/dev/video*")),
         }
 
+    def handle_action(self, req):
+        action = req.get("action", "state")
+        with self.lock:
+            resp = {"ok": True}
+            if action == "state":
+                resp.update(self.get_state())
+            elif action == "set_motor":
+                self.set_motor(req.get("motor", 1), req.get("speed", 0))
+                resp.update(self.get_state())
+            elif action == "set_output":
+                self.set_output(req.get("output", 1), req.get("pwm", 0))
+                resp.update(self.get_state())
+            elif action == "set_output_mode":
+                self.set_output_mode(req.get("motor_mode", True))
+                resp.update(self.get_state())
+            elif action == "set_input_mode":
+                self.set_input_mode(req.get("input", 1), req.get("mode", "switch"))
+                resp.update(self.get_state())
+            elif action == "reset_counter":
+                self.reset_counter(req.get("counter", 1))
+                resp.update(self.get_state())
+            elif action == "stop_all":
+                self.stop_all()
+                resp.update(self.get_state())
+            elif action == "disconnect":
+                self.stop_all()
+                resp["connected"] = False
+                return resp, True
+            else:
+                return {"ok": False, "error": "unknown action"}, False
+            return resp, False
+
     def close(self):
-        try:
-            self.stop_all()
-            time.sleep(0.06)
-            self.txt.stopOnline()
-        except Exception:
-            pass
+        with self.lock:
+            try:
+                self.stop_all()
+                time.sleep(0.05)
+                self.txt.stopOnline()
+            except Exception:
+                pass
+
+
+class ReusableHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 def main():
@@ -144,35 +191,150 @@ def main():
             pass
 
     bridge = TxtIoBridge()
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(SOCK_PATH)
+    state_lock = threading.Lock()
+    shared = {
+        "running": True,
+        "last_activity": time.monotonic(),
+        "sse_clients": 0,
+    }
+
+    def touch():
+        with state_lock:
+            shared["last_activity"] = time.monotonic()
+
+    def stop_daemon():
+        with state_lock:
+            shared["running"] = False
+
+    class IoHTTPHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass  # keep silent
+
+        def _cors_headers(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Cache-Control", "no-store")
+
+        def do_OPTIONS(self):
+            touch()
+            self.send_response(204)
+            self._cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            touch()
+            if self.path.startswith("/events"):
+                self.send_response(200)
+                self._cors_headers()
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+
+                with state_lock:
+                    shared["sse_clients"] += 1
+                last_payload = None
+                last_send = 0.0
+                try:
+                    while shared["running"]:
+                        touch()
+                        with bridge.lock:
+                            st = bridge.get_state()
+                        payload = json.dumps(st, separators=(",", ":"))
+                        now = time.monotonic()
+                        if payload != last_payload:
+                            msg = f"data: {payload}\n\n".encode("utf-8")
+                            self.wfile.write(msg)
+                            self.wfile.flush()
+                            last_payload = payload
+                            last_send = now
+                        elif (now - last_send) >= 2.0:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            last_send = now
+                        time.sleep(0.08)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    with state_lock:
+                        shared["sse_clients"] = max(0, shared["sse_clients"] - 1)
+                        shared["last_activity"] = time.monotonic()
+                return
+
+            if self.path.startswith("/api"):
+                with bridge.lock:
+                    st = bridge.get_state()
+                body = json.dumps({"ok": True, **st}).encode("utf-8")
+                self.send_response(200)
+                self._cors_headers()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            touch()
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length) if 0 < length <= 65536 else b"{}"
+            try:
+                req = json.loads(raw.decode("utf-8"))
+                resp, should_stop = bridge.handle_action(req)
+            except Exception as exc:
+                resp, should_stop = {"ok": False, "error": str(exc)}, False
+
+            body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+            self.send_response(200)
+            self._cors_headers()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            if should_stop:
+                stop_daemon()
+
+    http_srv = ReusableHTTPServer(("0.0.0.0", HTTP_PORT), IoHTTPHandler)
+    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    http_thread.start()
+
+    unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    unix_srv.bind(SOCK_PATH)
     os.chmod(SOCK_PATH, 0o660)
-    srv.listen(8)
-    srv.settimeout(1.0)
+    unix_srv.listen(8)
+    unix_srv.settimeout(0.5)
 
-    running = True
+    def _sig(_s, _f):
+        stop_daemon()
 
-    def _stop(_sig, _frame):
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGTERM, _stop)
-    signal.signal(signal.SIGINT, _stop)
-
-    last_activity = time.monotonic()
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
 
     try:
-        while running:
-            if time.monotonic() - last_activity > IDLE_TIMEOUT_SEC:
+        while shared["running"]:
+            with state_lock:
+                idle_sec = time.monotonic() - shared["last_activity"]
+                active_sse = shared["sse_clients"]
+            if active_sse == 0 and idle_sec > IDLE_TIMEOUT_SEC:
                 break
+
             try:
-                conn, _ = srv.accept()
+                conn, _ = unix_srv.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
 
-            last_activity = time.monotonic()
+            touch()
             try:
                 conn.settimeout(2.0)
                 data = b""
@@ -184,37 +346,10 @@ def main():
                     if len(data) > 65536:
                         break
                 req = json.loads(data.decode("utf-8"))
-                action = req.get("action", "state")
-                resp = {"ok": True}
-
-                if action == "state":
-                    resp.update(bridge.get_state())
-                elif action == "set_motor":
-                    bridge.set_motor(req.get("motor", 1), req.get("speed", 0))
-                    resp.update(bridge.get_state())
-                elif action == "set_output":
-                    bridge.set_output(req.get("output", 1), req.get("pwm", 0))
-                    resp.update(bridge.get_state())
-                elif action == "set_output_mode":
-                    bridge.set_output_mode(req.get("motor_mode", True))
-                    resp.update(bridge.get_state())
-                elif action == "set_input_mode":
-                    bridge.set_input_mode(req.get("input", 1), req.get("mode", "switch"))
-                    resp.update(bridge.get_state())
-                elif action == "reset_counter":
-                    bridge.reset_counter(req.get("counter", 1))
-                    resp.update(bridge.get_state())
-                elif action == "stop_all":
-                    bridge.stop_all()
-                    resp.update(bridge.get_state())
-                elif action == "disconnect":
-                    bridge.stop_all()
-                    resp["connected"] = False
-                    running = False
-                else:
-                    resp = {"ok": False, "error": "unknown action"}
-
+                resp, should_stop = bridge.handle_action(req)
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                if should_stop:
+                    stop_daemon()
             except Exception as exc:
                 try:
                     conn.sendall(
@@ -225,9 +360,15 @@ def main():
             finally:
                 conn.close()
     finally:
+        stop_daemon()
+        try:
+            http_srv.shutdown()
+            http_srv.server_close()
+        except Exception:
+            pass
         bridge.close()
         try:
-            srv.close()
+            unix_srv.close()
         except Exception:
             pass
         try:
