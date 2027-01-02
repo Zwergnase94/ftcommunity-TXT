@@ -1,7 +1,7 @@
 [app]
 name: ROBO Pro Coding
 category: System
-author: ft:community
+author: Manuel Neumann
 icon: icon.png
 desc: ROBO Pro Coding bridge settings & firmware version
 exec: robopro_app.py

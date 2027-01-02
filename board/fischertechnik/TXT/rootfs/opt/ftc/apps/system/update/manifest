@@ -1,7 +1,7 @@
 [app]
 name: Update
 category: System
-author: ft:community
+author: Manuel Neumann
 icon: icon.png
 desc: Check for and install firmware updates
 exec: update.py
