@@ -251,15 +251,17 @@ class AccessPointDialog(TouchDialog):
         active = is_ap_active()
         if active:
             self.status_lbl.setText("AP: AKTIV (192.168.8.2)")
-            self.toggle_btn.setText(QCoreApplication.translate("AP", "Stop AP (Client Mode)"))
+            self.toggle_btn.setText(QCoreApplication.translate("AP", "Stop AP"))
             self.toggle_btn.setStyleSheet(
-                "QPushButton { background-color: #c92a2a; color: white; font-weight: bold; padding: 6px; }"
+                "QPushButton { background-color: #c92a2a; color: white;"
+                " font-size: 15px; font-weight: bold; padding: 6px 4px; }"
             )
         else:
-            self.status_lbl.setText("AP: AUS (Client-Modus)")
-            self.toggle_btn.setText(QCoreApplication.translate("AP", "Start Access Point"))
+            self.status_lbl.setText("AP: AUS (Client)")
+            self.toggle_btn.setText(QCoreApplication.translate("AP", "Start AP"))
             self.toggle_btn.setStyleSheet(
-                "QPushButton { background-color: #2b8a3e; color: white; font-weight: bold; padding: 6px; }"
+                "QPushButton { background-color: #2b8a3e; color: white;"
+                " font-size: 15px; font-weight: bold; padding: 6px 4px; }"
             )
 
     def on_toggle(self):
